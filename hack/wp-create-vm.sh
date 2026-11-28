@@ -41,6 +41,7 @@ spec:
             - name: lun0
               lun:
                 bus: scsi
+              errorPolicy: report
       volumes:
         - name: disk0
           containerDisk:

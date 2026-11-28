@@ -1,14 +1,21 @@
 # kubevirt-force-rw-disk-addon
 
-Allows KubeVirt VMs to start with SCSI write-protected LUNs (e.g., passive DR replicas on Dell Powermax). After a DR role swap, writes succeed immediately without VM restart — matching VMware RDM behavior.
+This add-on lets a KubeVirt VM start with a passive SAN LUN exposed through a read-only multipath map, such as a Dell PowerMax disaster recovery replica. Use it when the guest needs to stay running across a storage role swap.
 
-## How it works
+## When it applies
 
-QEMU checks `ioctl(BLKROGET)` during block device initialization and refuses to start if the device is read-only. A small shared library intercepts this call and returns `readonly=0`, allowing the VM to start. Writes to the passive LUN reach the array and get rejected — the guest sees I/O errors, which application middleware handles. After role swap, writes succeed immediately.
+Check the host block device that backs the VM volume, typically `/dev/mapper/<map>`. Two conditions must hold while the replica is passive:
 
-The library is loaded via `/etc/ld.so.preload` (not the `LD_PRELOAD` environment variable) because `qemu-kvm` has file capabilities that cause glibc to ignore `LD_PRELOAD`.
+- The device accepts an `O_RDWR` open from QEMU.
+- `blockdev --getro` on that device returns `1`.
 
-Add an annotation to your VirtualMachine to enable the bypass:
+QEMU opens the device and then checks its read-only status with `BLKROGET`. The add-on intercepts that ioctl and returns writable. A failure during the open itself, such as `EROFS` on a write-protected SCSI path, occurs before the add-on can help.
+
+The host and array still enforce write protection. After promotion, guest writes can succeed in the running VM once the host storage path accepts writes. Recovery time depends on the storage stack and the guest's handling of I/O errors.
+
+## Configure a VM
+
+Install the webhook for your platform, then add the annotation under `spec.template.metadata.annotations` so it applies to newly created launcher pods. This VM excerpt attaches a block-mode PVC as a SCSI LUN:
 
 ```yaml
 apiVersion: kubevirt.io/v1
@@ -34,39 +41,14 @@ spec:
             claimName: my-write-protected-lun
 ```
 
-Setting `errorPolicy: report` is recommended for write-protected LUNs. The default policy (`stop`) pauses the VM on the first write error. With `report`, write errors are passed through to the guest so application middleware can handle them.
+Use `errorPolicy: report` to pass write errors to the guest so its applications can handle them while the replica is passive. The `stop` policy can pause the VM on a write error.
 
-The addon provides the following components:
+## Scope and prerequisites
 
-1. **Pod mutating webhook** — intercepts virt-launcher pod creation. When the pod has `kubevirt.io/force-rw-disk: "true"`, it injects an init container and mounts the shared library into the compute container via `/etc/ld.so.preload`
-2. **Init container image** — minimal image containing the `blkro_override.so` shared library
-
-## Limitations
-
-- **amd64 only** — the shared library is compiled for x86_64
-- The `ld.so.preload` intercept applies to all processes in the compute container, not just QEMU. The intercept only affects `BLKROGET` ioctls, which are harmless for non-QEMU processes
-- The webhook has `failurePolicy: Ignore` — if the webhook is unavailable, VMs will start without the bypass
-
-## Build
-
-```bash
-make build         # build binaries
-make test          # run tests
-make images        # build container images
-make push          # push container images
-```
-
-Override the image registry and tag:
-
-```bash
-make images IMAGE_REGISTRY=quay.io/myorg IMAGE_TAG=v1.0.0
-make push IMAGE_REGISTRY=quay.io/myorg IMAGE_TAG=v1.0.0
-```
-
-## Prerequisites
-
-- KubeVirt 1.0+
-- The KubeVirt `Sidecar` feature gate is **not** required
+- Use a cluster with KubeVirt 1.0 or later installed and amd64 compute nodes for the distributed images.
+- On annotated launcher pods, the mutating webhook injects an init container that copies the shared library into a shared volume. The compute container loads it through `/etc/ld.so.preload`. This setup does not require the KubeVirt Sidecar feature gate.
+- The annotation applies to the whole VM. Processes loading the library in the compute container receive a writable result for every `BLKROGET` request, including requests for other attached disks.
+- The webhook uses `failurePolicy: Ignore`. If it is unavailable, pod admission can proceed without the library and QEMU can still reject the LUN.
 
 ## Install from release
 
@@ -85,9 +67,17 @@ kubectl apply -f https://github.com/cert-manager/cert-manager/releases/latest/do
 kubectl apply -f https://github.com/openshift-cnv/kubevirt-force-rw-disk-addon/releases/latest/download/force-rw-disk-addon-kubernetes.yaml
 ```
 
-To install a specific version, replace `latest` with the version tag (e.g., `v0.1.0`).
+To install a specific version, use `/releases/download/<tag>/<manifest>.yaml` in place of `/releases/latest/download/<manifest>.yaml`.
 
-## Deploy from source
+## Build and deploy from source
+
+Build the webhook with Go and run its tests with `make build` and `make test`. To deploy your own images, build and push both images with Podman to a registry the cluster can pull from:
+
+```bash
+make images IMAGE_REGISTRY=quay.io/myorg IMAGE_TAG=v1.0.0
+make push IMAGE_REGISTRY=quay.io/myorg IMAGE_TAG=v1.0.0
+```
+
 
 **OpenShift** (uses serving-cert annotation for TLS, no cert-manager required):
 
@@ -103,30 +93,35 @@ make deploy-kubernetes IMAGE_REGISTRY=quay.io/myorg IMAGE_TAG=v1.0.0
 
 ## Testing with a simulated write-protected LUN
 
-Scripts in `hack/` create a write-protected SCSI device using the `scsi_debug` kernel module:
+Use a test node with the `scsi_debug` and device-mapper multipath kernel modules and the host tools `dmsetup` and `blockdev`. The scripts use a privileged virt-handler pod to configure the host. Setup loads `scsi_debug` with `wp=1`, creates a read-only single-path multipath map, and checks that the map accepts a read-write open while reporting read-only. It exposes the map through a local block PV pinned to that node.
 
 ```bash
-./hack/wp-setup.sh        # create write-protected LUN, PV, PVC
-./hack/wp-create-vm.sh    # create VM with the LUN attached
-./hack/wp-teardown.sh     # clean up everything
+./hack/wp-setup.sh
+./hack/wp-create-vm.sh
+kubectl get vmi -n default wp-test-vm -w
 ```
 
-Verify the bypass is working:
+Once the VMI is running, check the compute container log for the intercepted ioctl. These examples use the default namespace and VM name. If you override `PVC_NAMESPACE` or `VM_NAME`, use those values in the kubectl commands.
 
 ```bash
-kubectl logs $(kubectl get pod -l vm.kubevirt.io/name=wp-test-vm -o name) | grep blkro
+vmi_uid=$(kubectl get vmi -n default wp-test-vm -o jsonpath='{.metadata.uid}')
+kubectl logs -n default -l "kubevirt.io/created-by=$vmi_uid" -c compute --tail=-1 | grep blkro_override
 ```
+
+This exercises startup with a passive LUN. Verifying recovery after a role swap requires promoting the backing storage and checking guest writes on the same running VM. To remove the test VM, storage resources, map, and simulated device, run `./hack/wp-teardown.sh`.
 
 ## Generate release manifests
 
 For CI pipelines that produce release artifacts:
 
 ```bash
-make manifests-openshift SIDECAR_IMAGE=... WEBHOOK_IMAGE=... > release-openshift.yaml
-make manifests-kubernetes SIDECAR_IMAGE=... WEBHOOK_IMAGE=... > release-kubernetes.yaml
+make -s manifests-openshift IMAGE_REGISTRY=quay.io/myorg IMAGE_TAG=v1.0.0 > release-openshift.yaml
+make -s manifests-kubernetes IMAGE_REGISTRY=quay.io/myorg IMAGE_TAG=v1.0.0 > release-kubernetes.yaml
 ```
 
 ## Uninstall
+
+For a release installation, run `kubectl delete -f` with the same versioned add-on manifest used for installation. From a source checkout, use the target for your platform.
 
 ```bash
 make undeploy-openshift    # OpenShift

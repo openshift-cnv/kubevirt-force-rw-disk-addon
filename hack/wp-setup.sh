@@ -32,7 +32,7 @@ exec_handler_chroot() {
 
 # Load scsi_debug kernel module with write-protect enabled
 echo "Loading scsi_debug module with write-protect..."
-exec_handler_chroot /usr/sbin/modprobe scsi_debug dev_size_mb=8 wr_protect=1
+exec_handler_chroot /usr/sbin/modprobe scsi_debug dev_size_mb=8 wp=1
 
 # Wait for the device to appear and find its address/path
 echo "Waiting for SCSI device..."
@@ -56,19 +56,42 @@ DEVICE="/dev/${BLOCK_DEV}"
 echo "SCSI device address: $ADDRESS"
 echo "Block device: $DEVICE"
 
-# Set the block device read-only at the kernel level
-# scsi_debug wr_protect=1 sets the SCSI WP bit but the kernel may not
-# translate it to BLKROGET. Force it with blockdev --setro to simulate
-# a real write-protected LUN (e.g., Dell Powermax passive DR replica).
-echo "Setting block device read-only..."
-exec_handler_chroot /usr/sbin/blockdev --setro "$DEVICE"
-
-RO=$(exec_handler_chroot /usr/sbin/blockdev --getro "$DEVICE")
-echo "Device read-only: $RO"
-if [ "$RO" != "1" ]; then
-    echo "ERROR: Failed to set device read-only"
+# Use one path to exercise the same kernel target as a multipath LUN.
+MAP_NAME=kubevirt-scsi-wp
+MAP_UUID=KUBEVIRT-scsi-wp-test
+echo "Checking write protection on $DEVICE..."
+if [ "$(exec_handler_chroot /usr/sbin/blockdev --getro "$DEVICE")" != 1 ]; then
+    echo "ERROR: $DEVICE is writable. Check whether scsi_debug was already loaded without wp=1." >&2
     exit 1
 fi
+echo "Reading size and device number for $DEVICE..."
+SECTORS=$(exec_handler_chroot /usr/sbin/blockdev --getsz "$DEVICE")
+DEVNO=$(exec_handler_chroot /bin/cat "/sys/class/block/$BLOCK_DEV/dev")
+TABLE="0 $SECTORS multipath 0 0 1 1 round-robin 0 1 1 $DEVNO 1"
+echo "Looking up multipath map $MAP_NAME..."
+if ! exec_handler_chroot /usr/sbin/dmsetup info "$MAP_NAME" >/dev/null 2>&1; then
+    echo "Creating read-only multipath map $MAP_NAME..."
+    # The handler may use a different IPC namespace from host udev.
+    exec_handler_chroot /usr/sbin/dmsetup --noudevsync create "$MAP_NAME" --uuid "$MAP_UUID" --readonly --table "$TABLE"
+fi
+echo "Verifying multipath table for $MAP_NAME..."
+if [ "$(exec_handler_chroot /usr/sbin/dmsetup info -c --noheadings -o uuid "$MAP_NAME" | xargs)" != "$MAP_UUID" ] ||
+   [ "$(exec_handler_chroot /usr/sbin/dmsetup table "$MAP_NAME" | xargs)" != "$TABLE" ]; then
+    echo "ERROR: Existing $MAP_NAME does not match the requested test map." >&2
+    exit 1
+fi
+echo "Creating device node for $MAP_NAME..."
+exec_handler_chroot /usr/sbin/dmsetup mknodes "$MAP_NAME"
+DEVICE="/dev/mapper/$MAP_NAME"
+echo "Checking write protection on $DEVICE..."
+RO=$(exec_handler_chroot /usr/sbin/blockdev --getro "$DEVICE")
+if [ "$RO" != 1 ]; then
+    echo "ERROR: Expected BLKROGET=1 on $DEVICE" >&2
+    exit 1
+fi
+# Open the existing block device O_RDWR and close it without writing.
+echo "Testing read-write open on $DEVICE..."
+exec_handler_chroot /bin/sh -c 'test -b "$1" && exec 3<>"$1"' sh "$DEVICE"
 
 # Create StorageClass
 echo "Creating StorageClass $SC_NAME..."
